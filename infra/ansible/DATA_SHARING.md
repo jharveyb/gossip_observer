@@ -121,7 +121,7 @@ Metadata always lives under `/var/lib/garage/meta` (managed by systemd's `StateD
   this to grow the cluster**: adding a node needs only a `garage_nodes` entry,
   and changing the factor on a live cluster takes it offline. See "Changing the
   replication factor" below.
-- `garage_nodes` — one entry per cluster node (`host`, `zone`, `capacity`,
+- `garage_nodes` — one entry per cluster node (`host`, `zone`, `capacity_gb`,
   `rpc_addr`, `node_id`). This one list drives both the cluster layout and
   every node's `bootstrap_peers`, so there is no separate peer list to keep in
   sync. Each node's config gets *the other* nodes as peers, never itself.
@@ -148,7 +148,7 @@ ansible-playbook data_sharing_init.yml --ask-vault-pass
 
 Plays run in this order (each tag-gated):
 
-1. **`--tags garage`** — Install Garage on every `[garage]` host, then bootstrap the cluster (layout + bucket + archiver-sync key) **once** on the first host in the group. Bootstrap is fully idempotent: it parses `garage layout show` to derive the next layout version, probes for an existing bucket/key before attempting creation, and can be safely re-run after a partial failure.
+1. **`--tags garage`** — Install Garage on every `[garage]` host, then bootstrap the cluster (layout + bucket + archiver-sync key) **once** on the first host in the group. Bootstrap is fully idempotent: it reads the applied layout (`garage json-api GetClusterLayout`), assigns nodes that are missing or whose `capacity_gb` differs from `garage_nodes`, applies `<current version + 1>`, probes for an existing bucket/key before attempting creation, and can be safely re-run after a partial failure. It refuses to run if layout changes are already staged (it would apply them too) and refuses to move a node to a different zone.
 2. **`--tags caddy`** — Install Caddy on every `[caddy_proxy]` host. Caddy listens on `127.0.0.1:3939` only; no public port is opened.
 
 First run might take a few minutes: Garage downloads its binary, Caddy and cloudflared install via apt, the tunnel comes up and reports "HEALTHY" in the dashboard.
@@ -271,7 +271,7 @@ Adding storage nodes does **not** involve the replication factor. Leave
    ```yaml
    - host: "closet-full-indexer" # Must match inventory_hostname
      zone: "closet"              # Nodes that can fail together share a zone
-     capacity: "250G"            # Keep well under the data disk's free space
+     capacity_gb: 250            # Integer GB (10^9 B); well under the disk's free space
    ```
 
 3. Leave `node_id` out of the new entry for now — you can't know it until

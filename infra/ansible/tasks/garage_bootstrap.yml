@@ -15,12 +15,17 @@
 # the show_keys task.
 #
 # To expand from 1 → N nodes later:
-#   1. Add the host to [garage] and add a garage_nodes entry (zone, capacity,
+#   1. Add the host to [garage] and add a garage_nodes entry (zone, capacity_gb,
 #      rpc_addr). Leave node_id out until the node has run once.
 #   2. Re-run the playbook, ideally with --limit <newhost>: the existing nodes'
-#      configs don't depend on the new entry, so nothing restarts. The
-#      layout-version detection below sees the new node missing from the
-#      current layout, assigns it, and applies version <current+1>.
+#      configs don't depend on the new entry, so nothing restarts. The layout
+#      diff below sees the new node missing from the applied layout, assigns
+#      it, and applies version <current+1>.
+#
+# Changing a node's `capacity_gb` in garage_nodes works the same way: the diff
+# re-assigns that node and applies <current+1>. The node's host must be in the
+# play (it needs the node-ID fact), so don't --limit it away. Changing a node's
+# `zone` is refused; see the "Refuse to change a node's zone" task.
 #   3. Fill in the new node's node_id from `garage node id -q` so the other
 #      nodes list it as a bootstrap peer on their next config deploy.
 #
@@ -61,47 +66,144 @@
   delegate_to: "{{ groups['garage'][0] }}"
   block:
     # --- Layout ---
-    # `garage layout apply --version N` requires N == current_version + 1, so
-    # we read the current version from `layout show` rather than hardcoding 1.
+    # Reconciles the *applied* layout against garage_nodes: assigns nodes that
+    # have no role yet, and re-assigns nodes whose capacity differs. Read via
+    # the JSON admin API rather than `garage layout show`: the text form rounds
+    # capacity to 0.1 GiB (500G prints as "465.7 GiB") and mixes the staged
+    # section into the same output, so a staged-but-unapplied node looked
+    # already assigned and never got applied.
+    #
+    # The layout version is read on every run and applied as current + 1
+    # (Garage requires exactly that), so versions bumped by hand are fine.
     - name: Fetch current cluster layout
-      ansible.builtin.command: garage layout show
-      register: garage_layout_show
+      ansible.builtin.command: garage json-api GetClusterLayout
+      register: garage_layout_json
       changed_when: false
+      check_mode: false
 
-    - name: Parse current layout version
+    - name: Parse current cluster layout
       ansible.builtin.set_fact:
-        garage_current_layout_version: >-
-          {{ ((garage_layout_show.stdout
-               | regex_findall('Current cluster layout version:\s*(\d+)'))
-              + ['0']) | first | int }}
+        garage_layout: "{{ garage_layout_json.stdout | from_json }}"
 
-    - name: Assign each Garage node to the layout if missing
-      ansible.builtin.command:
-        cmd: >-
-          garage layout assign {{ hostvars[item.host].garage_node_id }}
-          --zone {{ item.zone }}
-          --capacity {{ item.capacity }}
-          --tag {{ item.host }}
+    # `layout apply` applies *everything* staged, so a leftover half-finished
+    # manual change would ride along silently with ours.
+    - name: Refuse to run with layout changes already staged
+      ansible.builtin.assert:
+        that:
+          - garage_layout.stagedRoleChanges | length == 0
+          - garage_layout.stagedParameters is none
+        fail_msg: >-
+          The cluster has staged but unapplied layout changes (layout version
+          {{ garage_layout.version }}). Applying ours would apply those too.
+          Inspect them with `garage layout show`, then either apply them by hand
+          (`garage layout apply --version {{ garage_layout.version + 1 }}`) or
+          discard them (`garage layout revert`), and re-run.
+        quiet: true
+
+    # capacity_gb is a plain integer of decimal GB, which is what Garage's
+    # "G" means (10^9 bytes), so the applied layout's byte count compares
+    # directly against capacity_gb * 10^9 with no unit parsing.
+    - name: Check every garage_nodes capacity_gb is a positive integer
+      ansible.builtin.assert:
+        that:
+          - item.capacity_gb is defined
+          - item.capacity_gb is integer
+          - item.capacity_gb > 0
+        fail_msg: >-
+          garage_nodes entry for {{ item.host }} needs capacity_gb as a
+          positive integer number of GB (10^9 bytes), e.g. `capacity_gb: 500`.
+        quiet: true
       loop: "{{ garage_nodes }}"
       loop_control:
+        label: "{{ item.host }}: {{ item.capacity_gb | default('missing') }}"
+
+    # One entry per node whose applied role is missing or has the wrong
+    # capacity. Nodes with no node-ID fact are left out: the host isn't in this
+    # play (--limit), or it failed before reaching the node-ID task.
+    - name: Diff garage_nodes against the applied layout
+      ansible.builtin.set_fact:
+        garage_layout_changes: >-
+          {%- set ns = namespace(out=[]) -%}
+          {%- for n in garage_nodes if hostvars[n.host].garage_node_id is defined -%}
+            {%- set id = hostvars[n.host].garage_node_id -%}
+            {%- set role = (garage_layout.roles | selectattr('id', 'equalto', id) | list + [none]) | first -%}
+            {%- if role is none or role.capacity != n.capacity_gb * 10 ** 9 or role.zone != n.zone -%}
+              {%- set ns.out = ns.out + [{
+                    'host': n.host, 'id': id, 'zone': n.zone,
+                    'capacity_gb': n.capacity_gb, 'current': role}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ ns.out }}
+        garage_layout_unchecked: >-
+          {%- set ns = namespace(out=[]) -%}
+          {%- for n in garage_nodes if hostvars[n.host].garage_node_id is not defined -%}
+            {%- set ns.out = ns.out + [n.host] -%}
+          {%- endfor -%}
+          {{ ns.out }}
+
+    # Otherwise a capacity edit for a node outside --limit is silently a no-op.
+    - name: Report garage_nodes left out of the layout diff
+      ansible.builtin.debug:
+        msg: >-
+          Not compared against the layout, because they have no node-ID fact
+          (not in this play, or failed before the node-ID task):
+          {{ garage_layout_unchecked | join(', ') }}. Capacity changes for them
+          are applied only on a run that includes them.
+      when: garage_layout_unchecked | length > 0
+
+    # Moving a node to another zone reshuffles which replicas live where, so
+    # it stays a deliberate manual step rather than a side effect of a re-run.
+    # Gate on `when`, not inside `that`: fail_msg is templated even when the
+    # assertion passes, and a new node's `current` is null.
+    - name: Refuse to change a node's zone
+      when: item.current is not none
+      ansible.builtin.assert:
+        that: item.current.zone == item.zone
+        fail_msg: >-
+          {{ item.host }} is in zone "{{ item.current.zone }}" in the applied
+          layout, but garage_nodes says "{{ item.zone }}". The playbook won't
+          move a node between zones. Either set zone back to
+          "{{ item.current.zone }}" in garage_nodes, or move it by hand
+          (`garage layout assign {{ item.id[:16] }} --zone {{ item.zone }}`,
+          review with `garage layout show`, then
+          `garage layout apply --version {{ garage_layout.version + 1 }}`).
+        quiet: true
+      loop: "{{ garage_layout_changes }}"
+      loop_control:
         label: "{{ item.host }}"
-      register: garage_layout_assign
+
+    - name: Assign new nodes and capacity changes to the layout
+      ansible.builtin.command:
+        cmd: >-
+          garage layout assign {{ item.id }}
+          --zone {{ item.zone }}
+          --capacity {{ item.capacity_gb }}G
+          --tag {{ item.host }}
+      loop: "{{ garage_layout_changes }}"
+      loop_control:
+        label: >-
+          {{ item.host }}:
+          {{ 'new node' if item.current is none
+             else 'capacity ' ~ ('%g' | format(item.current.capacity / 10 ** 9)) ~ 'G -> ' ~ item.capacity_gb ~ 'G' }}
+      changed_when: true
+
+    # Garage drops an assign that matches the applied role, so if our bytes
+    # conversion ever disagreed with Garage's there'd be nothing staged here,
+    # and `layout apply` would fail. Re-read and apply only what is staged.
+    - name: Fetch staged layout changes
+      ansible.builtin.command: garage json-api GetClusterLayout
+      register: garage_layout_staged_json
+      changed_when: false
+      check_mode: false  # read-only; under --check it reads "nothing staged"
+      when: garage_layout_changes | length > 0
+
+    - name: Apply the staged layout
+      ansible.builtin.command:
+        cmd: "garage layout apply --version {{ garage_layout.version + 1 }}"
       changed_when: true
       when:
-        # No fact = the host isn't in this play (--limit), or it failed before
-        # reaching the node-ID task. Skip it rather than templating an
-        # undefined into the command.
-        - hostvars[item.host].garage_node_id is defined
-        # Match on the first 16 hex chars (short form used by `layout show`).
-        - hostvars[item.host].garage_node_id[:16] not in garage_layout_show.stdout
-
-    # Ansible aggregates a top-level `changed` over all iterations of a looped
-    # task, so this covers "any node was newly assigned".
-    - name: Apply layout if any node was newly assigned
-      ansible.builtin.command:
-        cmd: "garage layout apply --version {{ garage_current_layout_version | int + 1 }}"
-      when: garage_layout_assign.changed
-      changed_when: true
+        - garage_layout_changes | length > 0
+        - (garage_layout_staged_json.stdout | from_json).stagedRoleChanges | length > 0
 
     # --- Buckets (one per environment; see garage_buckets in group_vars) ---
     - name: Check whether each bucket exists

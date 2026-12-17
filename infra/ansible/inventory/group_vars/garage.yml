@@ -76,10 +76,14 @@ garage_consistency_mode: "consistent"
 #           together belong in the same zone. Only meaningful at replication
 #           factor >= 2, but set it truthfully now — a node's zone is fixed at
 #           assign time, and changing it later means re-running
-#           `garage layout assign` for that node by hand.
-# capacity: relative weight AND a real cap on what the node stores. Keep it
-#           comfortably under the free space of the disk holding
-#           garage_data_dir.
+#           `garage layout assign` for that node by hand (the bootstrap
+#           refuses a zone that disagrees with the applied layout).
+# capacity_gb: integer, decimal GB (10^9 bytes, Garage's "G"). Relative
+#           weight AND a real cap on what the node stores. Keep it comfortably
+#           under the free space of the disk holding garage_data_dir. Editing
+#           it here and re-running the garage_bootstrap tag re-assigns the node
+#           and applies the next layout version, as long as the node's host is
+#           in the play.
 # rpc_addr: the node's Tailscale IP; it's what the node publishes as
 #           rpc_public_addr, so it's the address other nodes dial.
 # node_id:  from `garage node id -q` on that node, minus the @addr suffix.
@@ -94,14 +98,19 @@ garage_consistency_mode: "consistent"
 garage_nodes:
   - host: "do-medium"
     zone: "dc1" # Matches the live layout — do not rename in place
-    capacity: "350G"
+    capacity_gb: 500
     rpc_addr: "100.85.59.117"
     node_id: "4d38659411275b4d17e3d7b37cb815c7fd11af058f13fec3b9457f14165adab0"
   - host: "closet-full-indexer"
     zone: "closet"
-    capacity: "350G"
+    capacity_gb: 500
     rpc_addr: "100.102.164.115"
     node_id: "6fac173c7f76086cc2a2a63d26e309c47ec4b84300b0a5d4e70607a0939b2e98"
+  - host: "doorstop-gobserver"
+    zone: "doorstop"
+    capacity_gb: 500
+    rpc_addr: "100.83.231.93"
+    node_id: "bbcf36d5d958393887288908840a1b86c86e1830720fbd20336c308f2cd027fe"
 
 # We have mostly 'large files'
 garage_block_size: "10M"

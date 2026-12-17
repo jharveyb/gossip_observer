@@ -151,13 +151,12 @@
           uv
           analysisPython
 
-          tmux
-
           # misc Rust CLIs
           cargo-sweep
           ripgrep
           tealdeer
           dust
+          difftastic
           hyperfine
           samply
           tokio-console
@@ -178,11 +177,14 @@
           # at its collection tree beats `ansible-galaxy install` into ~/.ansible,
           # and ansible-lint resolves modules through the same path.
           ANSIBLE_COLLECTIONS_PATH = "${pkgs.python3Packages.ansible}/${pkgs.python3.sitePackages}";
-          # uv's venvs (analysis/) run on the Nix python, which does not search
-          # the host's /usr/lib: manylinux wheels (duckdb, polars, vl-convert)
-          # then fail with "libstdc++.so.6: cannot open shared object file"
-          # (numpy >= 2.4 also wants libz.so.1).
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+          # uv's venvs (analysis/, query_results/) must not run on the Nix
+          # python: it does not search the host's /usr/lib, so manylinux wheels
+          # (duckdb, polars, vl-convert, numpy) fail with "libstdc++.so.6:
+          # cannot open shared object file". uv's own python builds load the
+          # host libs. A shell-wide LD_LIBRARY_PATH was the previous fix, but
+          # it breaks host binaries built against an older glibc (system nix:
+          # "GLIBC_2.38 not found").
+          UV_PYTHON_PREFERENCE = "only-managed";
           # Headless Chromium for analysis/ (gossip_metrics report checks).
           # The pip `playwright` in analysis/pyproject.toml is pinned to
           # pkgs.playwright-driver.version: each release expects one browser
@@ -194,6 +196,18 @@
           # text with zero size and screenshots come out blank.
           FONTCONFIG_FILE = "${playwrightFonts}";
         };
+
+        # The python packages above (ansible, analysisPython) put ~100 python3.14
+        # site-packages on PYTHONPATH via the mkShell setup hook. Their binaries
+        # are wrapped and don't need it, but it leaks into uv venvs, where e.g.
+        # analysisPython's numpy shadows the venv's ("No module named
+        # 'numpy._core._multiarray_umath'" on a 3.12 venv). Without it, the
+        # bare python3 that ansible propagates (ahead of analysisPython on PATH)
+        # no longer sees graph-tool, so put analysisPython first.
+        shellHook = ''
+          unset PYTHONPATH
+          export PATH="${analysisPython}/bin:$PATH"
+        '';
       };
     };
 }
