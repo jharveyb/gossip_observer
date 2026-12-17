@@ -1,0 +1,110 @@
+# Create one unprivileged Debian 13 LXC (vars: guest, pve_guest = defaults
+# combined with guest, pve_guest_exists), then make sure /dev/net/tun is passed
+# through for Tailscale. The tun check also runs for an existing CT, so a run
+# interrupted at that step resumes there.
+
+# mp0..N as "<storage>:<GiB>,mp=<path>[,<options>]": PVE-allocated volumes,
+# which an API token may create (host bind mounts it may not).
+- name: Reset the mount points for {{ guest.name }}
+  ansible.builtin.set_fact:
+    pve_lxc_mounts: {}
+
+- name: Build the mount points for {{ guest.name }}
+  ansible.builtin.set_fact:
+    pve_lxc_mounts: >-
+      {{ pve_lxc_mounts | combine({'mp' ~ idx:
+           (vol.storage | default(guest.storage)) ~ ':' ~ vol.size_gb
+           ~ ',mp=' ~ vol.mountpoint ~ ((',' ~ vol.options) if vol.options is defined else '')}) }}
+  loop: "{{ guest.extra_volumes | default([]) }}"
+  loop_control:
+    loop_var: vol
+    index_var: idx
+    label: "mp{{ idx }} {{ vol.mountpoint }}"
+
+- name: Create LXC {{ guest.name }}
+  when: not pve_guest_exists
+  vars:
+    pve_disk_storage: "{{ guest.storage }}"
+  community.proxmox.proxmox:
+    node: "{{ pve_node_name }}"
+    vmid: "{{ guest.vmid }}"
+    hostname: "{{ guest.name }}"
+    description: "gossip_observer {{ guest.name }}. Created by infra/ansible/proxmox_provision.yml."
+    tags: "{{ guest.tags | default(pve_guest_tags) }}"
+    ostemplate: "{{ pve_template_storage }}:vztmpl/{{ pve_lxc_template_file }}"
+    ostype: debian
+    unprivileged: true
+    # systemd in a Debian 13 CT needs nesting (PVE's UI sets it by default;
+    # the API does not).
+    features: ["nesting=1"]
+    cores: "{{ pve_guest.cores }}"
+    memory: "{{ pve_guest.memory }}"
+    swap: "{{ pve_guest.swap }}"
+    disk: "{{ pve_disk_storage }}:{{ pve_guest.disk_gb }}"
+    mounts: "{{ pve_lxc_mounts if pve_lxc_mounts | length > 0 else omit }}"
+    netif:
+      net0: >-
+        name=eth0,bridge={{ guest.bridge }},ip=dhcp,ip6={{
+        guest.ip6 | default(pve_guest_ip6_default) }},firewall=1
+    pubkey: "{{ lookup('ansible.builtin.file', ssh_pubkey_path) }}"
+    onboot: true
+    state: present
+    timeout: 300
+
+- name: Read the CT config of {{ guest.name }}
+  community.proxmox.proxmox_vm_info:
+    vmid: "{{ guest.vmid }}"
+    type: lxc
+    config: current
+  register: pve_ct
+  when: not ansible_check_mode
+
+- name: Pass /dev/net/tun into {{ guest.name }}
+  when:
+    - not ansible_check_mode
+    - pve_ct.proxmox_vms[0].config | dict2items | selectattr('key', 'match', '^dev[0-9]+$')
+      | map(attribute='value') | select('match', '^/dev/net/tun(,|$)') | list | length == 0
+  vars:
+    pve_dev_keys: >-
+      {{ pve_ct.proxmox_vms[0].config | dict2items | selectattr('key', 'match', '^dev[0-9]+$')
+         | map(attribute='key') | list }}
+    pve_tun_key: >-
+      {{ range(0, 256) | map('string') | map('regex_replace', '^', 'dev')
+         | reject('in', pve_dev_keys) | first }}
+    pve_tun_cmd: "pct set {{ guest.vmid }} --{{ pve_tun_key }} /dev/net/tun"
+  block:
+    # Device passthrough is root@pam only; no API token can set it.
+    - name: Set the tun device over root SSH on {{ guest.name }}
+      ansible.builtin.command: "{{ pve_tun_cmd }}"
+      changed_when: true
+      connection: ssh
+      vars:
+        ansible_user: root
+        ansible_python_interpreter: /usr/bin/python3
+      when: pve_root_ssh | bool
+
+    - name: Ask for the tun device to be set by hand on {{ guest.name }}
+      ansible.builtin.pause:
+        prompt: |-
+          No root SSH to PVE node {{ pve_node_name }}. As root on that node, run:
+
+              {{ pve_tun_cmd }}
+
+          then press Enter here (Ctrl-C, A aborts; re-running the playbook resumes)
+      when: not (pve_root_ssh | bool)
+
+    - name: Re-read the CT config of {{ guest.name }}
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ guest.vmid }}"
+        type: lxc
+        config: current
+      register: pve_ct_after
+
+    - name: Require /dev/net/tun on {{ guest.name }}
+      ansible.builtin.assert:
+        that: >-
+          pve_ct_after.proxmox_vms[0].config | dict2items | selectattr('key', 'match', '^dev[0-9]+$')
+          | map(attribute='value') | select('match', '^/dev/net/tun(,|$)') | list | length > 0
+        fail_msg: >-
+          {{ guest.name }} still has no /dev/net/tun passthrough. Run on node
+          {{ pve_node_name }}: {{ pve_tun_cmd }} and re-run this playbook.

@@ -66,3 +66,14 @@
     backrefs: true
     backup: true
   delegate_to: localhost
+
+# proxmox_provision.yml may have written a ProxyJump through the PVE node
+# (pve_guest_ssh_jump) for reaching the guest on the node's LAN. Over
+# Tailscale it's not needed, so drop it from this host's line.
+- name: Remove the pre-Tailscale ProxyJump from the inventory
+  become: false
+  ansible.builtin.replace:
+    path: "{{ playbook_dir }}{{ hostfile_path }}"
+    regexp: "^({{ inventory_hostname | regex_escape }} .*?) ansible_ssh_common_args='-o ProxyJump=[^']*'"
+    replace: "\\1"
+  delegate_to: localhost

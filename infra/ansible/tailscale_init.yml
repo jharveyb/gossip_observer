@@ -1,5 +1,6 @@
 - name: Tailscale setup
-  hosts: all
+  # pve_nodes are Proxmox hypervisors managed over their API, never configured as hosts
+  hosts: all:!pve_nodes
   # SSH in as our user, but use sudo for each command
   remote_user: "{{ nonroot_username }}"
   become: true

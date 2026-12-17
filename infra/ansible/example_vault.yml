@@ -37,3 +37,9 @@ controller_sync_s3_keys:
   "019c26ea-281a-71eb-b14a-dce305b168c8": # prod
     key_id: "GK0000000000000000000000"
     secret: "0000000000000000000000000000000000000000000000000000000000000000"
+
+# --- Proxmox API tokens (proxmox_provision.yml) ---
+# Keyed by [pve_nodes] inventory hostname; the token ID itself
+# (pve_api_user!pve_api_token_id) is in inventory/group_vars/pve_nodes.yml.
+pve_api_token_secrets:
+  doorstop: "00000000-0000-0000-0000-000000000000"

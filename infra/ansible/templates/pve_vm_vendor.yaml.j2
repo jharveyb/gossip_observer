@@ -1,0 +1,16 @@
+#cloud-config
+# Managed by infra/ansible proxmox_provision.yml (templates/pve_vm_vendor.yaml.j2).
+# Generic and secret-free: every gossip_observer VM on this node uses it as
+# cloud-init vendor data, merged under the user data Proxmox generates
+# (ciuser=root, sshkeys, ipconfig0).
+#
+# qemu-guest-agent: Proxmox reads the DHCP address through it.
+# disable_root: false: let the Proxmox-injected key log in as root, which is
+# what server_init.yml expects; it creates the 'goss' user.
+disable_root: false
+package_update: true
+packages:
+  - qemu-guest-agent
+  - python3
+runcmd:
+  - systemctl enable --now qemu-guest-agent

@@ -1,0 +1,93 @@
+# Create one VM from the Debian 13 genericcloud image (vars: guest, pve_guest
+# = defaults combined with guest, pve_guest_exists). Create is skipped if it
+# exists; the disk steps below still complete a half-provisioned VM.
+
+- name: Create VM {{ guest.name }}
+  when: not pve_guest_exists
+  vars:
+    pve_disk_storage: "{{ guest.storage }}"
+  block:
+    - name: Create VM from the cloud image {{ guest.name }}
+      community.proxmox.proxmox_kvm:
+        node: "{{ pve_node_name }}"
+        vmid: "{{ guest.vmid }}"
+        name: "{{ guest.name }}"
+        description: "gossip_observer {{ guest.name }}. Created by infra/ansible/proxmox_provision.yml."
+        tags: "{{ guest.tags | default(pve_guest_tags) }}"
+        ostype: l26
+        machine: q35
+        cpu: "{{ guest.cpu | default(pve_vm_cpu_default) }}"
+        numa_enabled: "{{ guest.numa | default(true) }}"
+        cores: "{{ pve_guest.cores }}"
+        memory: "{{ pve_guest.memory }}"
+        balloon: 0
+        scsihw: virtio-scsi-single
+        scsi:
+          scsi0: >-
+            {{ pve_disk_storage }}:0,import-from={{ pve_image_storage }}:import/{{ pve_vm_image_file
+            }},discard=on,iothread=1,ssd=1
+        ide:
+          ide2: "{{ pve_disk_storage }}:cloudinit"
+        boot: "order=scsi0"
+        net:
+          net0: "virtio,bridge={{ guest.bridge }},firewall=1"
+        agent: "enabled=1,fstrim_cloned_disks=1"
+        serial:
+          serial0: socket
+        vga: serial0
+        ciuser: root
+        sshkeys: "{{ lookup('ansible.builtin.file', ssh_pubkey_path) }}"
+        ipconfig:
+          ipconfig0: "ip=dhcp,ip6={{ guest.ip6 | default(pve_guest_ip6_default) }}"
+        cicustom: "vendor={{ pve_snippets_storage }}:snippets/{{ pve_vm_vendor_snippet }}"
+        onboot: true
+        state: present
+        # Covers the image import. proxmox_kvm only recognises a successful
+        # task, so a failed create also waits out the full timeout.
+        timeout: 900
+
+# Disk steps run for a resumed VM too (a run that died between create and
+# here), but only grow scsi0 when it is smaller than disk_gb and only add a
+# missing scsiN: proxmox_disk compares size strings, so it would try to
+# shrink a disk grown by hand, which PVE refuses.
+- name: Disks of {{ guest.name }}
+  when: not ansible_check_mode
+  vars:
+    pve_disk_storage: "{{ guest.storage }}"
+  block:
+    - name: Read the VM config of {{ guest.name }}
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ guest.vmid }}"
+        type: qemu
+        config: current
+      register: pve_vm_cfg
+
+    # The image is ~3 GB; cloud-init's growpart expands / on first boot.
+    - name: Grow the OS disk of {{ guest.name }}
+      community.proxmox.proxmox_disk:
+        vmid: "{{ guest.vmid }}"
+        disk: scsi0
+        size: "{{ pve_guest.disk_gb }}G"
+        state: resized
+      vars:
+        pve_scsi0_size: >-
+          {{ pve_vm_cfg.proxmox_vms[0].config.scsi0
+             | regex_search('(?:^|,)size=([^,]+)', '\1') | first | human_to_bytes }}
+      when: (pve_scsi0_size | int) < (pve_guest.disk_gb | int) * 1024 * 1024 * 1024
+
+    - name: Add extra disks to {{ guest.name }}
+      community.proxmox.proxmox_disk:
+        vmid: "{{ guest.vmid }}"
+        disk: "scsi{{ idx + 1 }}"
+        storage: "{{ vol.storage | default(pve_disk_storage) }}"
+        size: "{{ vol.size_gb }}"
+        discard: "on"
+        iothread: true
+        ssd: true
+        state: present
+      when: ('scsi' ~ (idx + 1)) not in pve_vm_cfg.proxmox_vms[0].config
+      loop: "{{ guest.extra_volumes | default([]) }}"
+      loop_control:
+        loop_var: vol
+        index_var: idx
+        label: "scsi{{ idx + 1 }} {{ vol.size_gb }}G ({{ vol.mountpoint | default('unmounted') }})"

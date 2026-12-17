@@ -2,5 +2,9 @@
 # Only called for hosts in the [proxmox] group
 #
 # Our Debian 13 base image already uses systemd-resolved, nothing to do here.
+# Unverified for LXCs from proxmox_provision.yml: the Debian CT template ships
+# without systemd-resolved and PVE rewrites the CT's /etc/resolv.conf at boot,
+# so `tailscale up --accept-dns` may need a fix here (install resolved, or
+# touch /etc/.pve-ignore.resolv.conf) once tried on a real CT.
 # We also skip the firewall task, since these VMs are behind NAT anyways, and
 # we aren't opening any public ports.

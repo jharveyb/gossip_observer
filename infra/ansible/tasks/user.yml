@@ -29,6 +29,15 @@
     # key path is specified in the vault
     key: "{{ lookup('file', ssh_pubkey_path) }}"
 
+# Cloud images ship sudo; Proxmox's debian-*-standard LXC template doesn't
+# (no /etc/sudoers.d, no visudo for the validate below).
+- name: Install sudo
+  ansible.builtin.apt:
+    name: sudo
+    state: present
+    update_cache: true
+    cache_valid_time: "{{ apt_cache_stale }}"
+
 - name: Enable passwordless sudo
   ansible.builtin.copy:
     content: "{{ nonroot_username }} ALL=(ALL) NOPASSWD: ALL\n"

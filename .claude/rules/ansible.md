@@ -9,6 +9,9 @@ paths:
 - Deploy every `.j2` with `ansible.builtin.template` (even variable-free), using the **bare filename** — Ansible searches `templates/`. Never `../templates/`.
 - Register template tasks and gate the systemd reload: `register: systemd_template_changed` → handler `Reload systemd config`. `notify:` config/binary deploys so services restart on change.
 
+## Defaults
+- **No default for a value that differs between hosts or clusters** (PVE storage IDs, bridges, interface names, mount paths, zones). Make it required where it's used (per guest / per instance / per host) and assert it in validation, rather than giving it a group_vars default or a `| default(...)` fallback in tasks. A plausible default (`local-lvm`, `vmbr0`) silently lands a guest on the wrong storage or network instead of failing. Defaults are for values that really are the same everywhere (pinned image versions, `local` for downloads).
+
 ## Handlers
 Handler names can't contain loop vars — the handler loops internally. Real handlers (`handlers/main.yml`), each guarded by `when: host_* is defined`:
 - `Restart all gossip collectors` (loops `host_collectors`)
@@ -100,6 +103,16 @@ Holds: collector `gossip_collector_mnemonics` and `collector_chain_source` (the 
   `/mnt/volume_nyc1_01` (992 G). Rsync history back in batches sized against `df -h /`, not
   against the bucket's free space. Re-rsyncing an already-published file is free (the sweep's diff
   is a listing lookup, not a request), so batches may safely overlap.
+
+## Proxmox provisioning (`proxmox_provision.yml`)
+Operator docs: README.md "Proxmox guests". Guests are defined in `inventory/group_vars/pve_nodes.yml`.
+- **Play shape:** `hosts: pve_nodes` + `connection: local` + `ansible_python_interpreter: "{{ ansible_playbook_python }}"`. The community.proxmox modules call each node's API from the control machine, and API auth comes from `module_defaults: group/community.proxmox.proxmox`. They need `proxmoxer` importable by the Python that runs Ansible, which is why flake.nix ships `ansibleEnv` (ansible-core + proxmoxer + requests, exposing only the `ansible*` bins so its python3 can't shadow `analysisPython`). Don't reintroduce `delegate_to: localhost` or a side interpreter.
+- ansible-lint reports `args[module]` "missing api_host, api_user" on every proxmox task. That's expected, because lint can't see `module_defaults`.
+- **An API token cannot do everything.** It can't write snippets, set LXC `devN` passthrough (`/dev/net/tun`), create host bind mounts, or set a hookscript; all of those are root@pam only. Those steps run per task with `connection: ssh` + `ansible_user: root` + `/usr/bin/python3`, and only when `pve_root_ssh` is true. Otherwise the play prints the manual step: it checks tun over the API (CT config). For the snippet, a token can't check up front, because the storage content listing hides snippets unless the token has `Datastore.Allocate`. So a missing snippet only shows up when VM start fails, and a rescue turns that into the manual step. The role's privileges come from the PVE source (per-option checks in qemu-server `check_vm_modify_config_perm`/`check_storage_access`, pve-container `check_ct_modify_config_perm`, pve-storage `check_volume_access`); the API viewer's `permissions` only covers the endpoint level. Targets are PVE 8 and 9, so check the `stable-bookworm`/`stable-8` branches as well as master (git.proxmox.com `hb=refs/heads/<branch>`), plus the `debian/changelog` for the version that introduced a feature. VMs need PVE ≥ 8.4 (qcow2 into `import` storage), which `proxmox_images.yml` asserts. Keep data on PVE-volume mount points (`storage:GiB,mp=…`), never bind mounts.
+- **Create-only.** A guest's presence in `[proxmox]` means it's done, so the play skips it. An existing vmid with the same name is resumed. For a VM that includes its disk steps: grow scsi0 only if it's smaller than requested, and add only missing `scsiN`. `proxmox_disk state=resized` compares size strings, so it would try to shrink a disk grown by hand. Any other vmid collision fails the run. Check an option against the community.proxmox module source too (in the nix store, `ansible_collections/community/proxmox`): the LXC module sends list `tags` as repeated form keys, which PVE rejects, and `proxmox_kvm`/`proxmox_template` misreport failed tasks (as a timeout and as "Checksum mismatch", respectively). Never add update or destroy paths without asking.
+- **`add_host` bypasses the host loop**: it runs once per play, even inside a per-node include. Each node appends to `pve_provisioned`, and one `add_host` loops over `ansible_play_hosts | map('extract', hostvars, 'pve_provisioned') | flatten`. The `hosts.ini` writers use `throttle: 1`, because every node's fork edits the same file.
+- **`[pve_nodes]` hosts are hypervisors, not hosts we configure.** `server_init.yml` and `tailscale_init.yml` run on `all:!pve_nodes`, and any new `hosts: all` play must exclude the group too.
+- **Core 2.19+ `when:` must be a boolean.** A bare list or string is an error, not falsy, so write `… | length == 0`.
 
 ## Data sharing stack (Garage + Caddy + Cloudflare Tunnel)
 Deployment/onboarding: `infra/ansible/DATA_SHARING.md`. Chain: Cloudflare Tunnel → Caddy (loopback + tailscale) → Garage S3. Hard-won gotchas:

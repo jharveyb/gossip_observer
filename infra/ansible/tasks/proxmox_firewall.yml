@@ -1,0 +1,96 @@
+# Attach datacenter security groups to one guest's net0 and enable its
+# firewall, before the guest's first start (vars: guest, pve_vm_type).
+#
+# Direct API calls: community.proxmox.proxmox_firewall can add group rules
+# but not set a guest's firewall options. Both need only VM.Config.Network on
+# the guest. Only missing groups are added and only missing options are set;
+# the guest's in/out policies are left as PVE has them (default in DROP,
+# out ACCEPT). no_log on every call: the auth header carries the token.
+
+- name: "Read datacenter firewall config for {{ guest.name }}"
+  ansible.builtin.uri:
+    url: "{{ pve_api_url }}/cluster/firewall/{{ item }}"
+    headers:
+      Authorization: "{{ pve_api_auth_header }}"
+    validate_certs: "{{ pve_api_validate_certs }}"
+  loop: [groups, options]
+  register: pve_dc_fw
+  no_log: true
+
+- name: "Require the security groups for {{ guest.name }}"
+  vars:
+    pve_dc_groups: "{{ pve_dc_fw.results[0].json.data | map(attribute='group') | list }}"
+  ansible.builtin.assert:
+    that: pve_fw_groups | difference(pve_dc_groups) | length == 0
+    fail_msg: >-
+      Security groups {{ pve_fw_groups | difference(pve_dc_groups) }} don't exist on the
+      datacenter of node {{ pve_node_name }} (it has {{ pve_dc_groups }}). Create them under
+      Datacenter > Firewall > Security Group, or change firewall_groups /
+      pve_guest_firewall_groups.
+
+- name: "Warn that the datacenter firewall is off ({{ guest.name }})"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the datacenter firewall on node {{ pve_node_name }}'s cluster is disabled,
+      so {{ guest.name }}'s firewall rules have no effect. Enable it under
+      Datacenter > Firewall > Options (this also turns on the host firewall).
+  when: (pve_dc_fw.results[1].json.data.enable | default(0) | int) != 1
+
+- name: "Read the firewall rules of {{ guest.name }}"
+  ansible.builtin.uri:
+    url: "{{ pve_fw_base }}/rules"
+    headers:
+      Authorization: "{{ pve_api_auth_header }}"
+    validate_certs: "{{ pve_api_validate_certs }}"
+  register: pve_guest_rules
+  no_log: true
+
+# PVE inserts a new rule at the top, so add in reverse to keep list order.
+- name: "Attach security groups to net0 of {{ guest.name }}"
+  ansible.builtin.uri:
+    url: "{{ pve_fw_base }}/rules"
+    method: POST
+    headers:
+      Authorization: "{{ pve_api_auth_header }}"
+    body_format: form-urlencoded
+    body:
+      type: group
+      action: "{{ item }}"
+      iface: net0
+      enable: 1
+    validate_certs: "{{ pve_api_validate_certs }}"
+  loop: "{{ pve_fw_groups | difference(pve_attached) | reverse | list }}"
+  vars:
+    pve_attached: >-
+      {{ pve_guest_rules.json.data | selectattr('type', 'equalto', 'group')
+         | map(attribute='action') | list }}
+  changed_when: true
+  no_log: true
+
+- name: "Read the firewall options of {{ guest.name }}"
+  ansible.builtin.uri:
+    url: "{{ pve_fw_base }}/options"
+    headers:
+      Authorization: "{{ pve_api_auth_header }}"
+    validate_certs: "{{ pve_api_validate_certs }}"
+  register: pve_guest_fw_opts
+  no_log: true
+
+# dhcp=1: the guest-level dhcp option defaults to off, which with an input
+# policy of DROP would block the DHCP replies the guest depends on.
+- name: "Enable the firewall, with DHCP allowed, of {{ guest.name }}"
+  ansible.builtin.uri:
+    url: "{{ pve_fw_base }}/options"
+    method: PUT
+    headers:
+      Authorization: "{{ pve_api_auth_header }}"
+    body_format: form-urlencoded
+    body:
+      enable: 1
+      dhcp: 1
+    validate_certs: "{{ pve_api_validate_certs }}"
+  when: >-
+    (pve_guest_fw_opts.json.data.enable | default(0) | int) != 1
+    or (pve_guest_fw_opts.json.data.dhcp | default(0) | int) != 1
+  changed_when: true
+  no_log: true

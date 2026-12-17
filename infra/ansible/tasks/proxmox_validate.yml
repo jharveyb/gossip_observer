@@ -1,0 +1,85 @@
+# Validate proxmox_guests once, then narrow to this node's pending guests.
+# Sets per node: pve_node_pending (guests to create/resume here),
+# pve_provisioned (filled by tasks/proxmox_guest.yml).
+
+- name: Check every guest entry
+  ansible.builtin.assert:
+    that:
+      - guest.name is defined and guest.name is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+      - guest.type is defined and guest.type in ['vm', 'lxc']
+      - guest.vmid is defined and (guest.vmid | int) >= 100
+      - guest.pve_host is defined and guest.pve_host in groups['pve_nodes']
+      - guest.type != 'lxc' or (guest.tags | default(pve_guest_tags) | length <= 1)
+      # Per guest, no node or group default: storage IDs and bridges differ
+      # between hosts and clusters.
+      - guest.storage is defined and guest.storage is string and guest.storage | length > 0
+      - guest.bridge is defined and guest.bridge is string and guest.bridge | length > 0
+      - >-
+        guest.extra_volumes | default([])
+        | rejectattr('size_gb', 'defined') | list | length == 0
+      - >-
+        guest.type != 'lxc' or guest.extra_volumes | default([])
+        | rejectattr('mountpoint', 'defined') | list | length == 0
+    fail_msg: >-
+      Bad proxmox_guests entry {{ guest }}: needs name (DNS label), type (vm|lxc),
+      vmid (>= 100), pve_host (one of {{ groups['pve_nodes'] }}), storage (PVE
+      storage ID for its disks) and bridge (e.g. vmbr0); every extra_volumes entry
+      needs size_gb, and on an LXC a mountpoint; an LXC takes at most one tag.
+    quiet: true
+  loop: "{{ proxmox_guests }}"
+  loop_control:
+    loop_var: guest
+    label: "{{ guest.name | default(guest) }}"
+
+# vmids are unique per PVE API endpoint (cluster or standalone host); two
+# standalone hosts may reuse one.
+- name: Check names and vmids are unique
+  vars:
+    pve_vmid_keys: >-
+      {{ proxmox_guests | map(attribute='pve_host') | map('extract', hostvars, 'pve_api_host')
+         | zip(proxmox_guests | map(attribute='vmid') | map('int')) | map('join', ':') | list }}
+    pve_names: "{{ proxmox_guests | map(attribute='name') | list }}"
+  ansible.builtin.assert:
+    that:
+      - pve_names | unique | length == pve_names | length
+      - pve_vmid_keys | unique | length == pve_vmid_keys | length
+    fail_msg: >-
+      Duplicate guest name or vmid (per API host) in proxmox_guests:
+      names {{ pve_names }}, api_host:vmid {{ pve_vmid_keys }}
+
+- name: Check -e guests names exist
+  ansible.builtin.assert:
+    that: guests | difference(proxmox_guests | map(attribute='name')) | length == 0
+    fail_msg: >-
+      Unknown guests {{ guests | difference(proxmox_guests | map(attribute='name')) }};
+      known: {{ proxmox_guests | map(attribute='name') | list }}
+  when: guests is defined
+
+# Guests already in [proxmox] were provisioned (or hand-made) earlier.
+- name: Select this node's pending guests
+  ansible.builtin.set_fact:
+    pve_provisioned: []
+    pve_node_pending: >-
+      {{ proxmox_guests
+         | selectattr('pve_host', 'equalto', inventory_hostname)
+         | rejectattr('name', 'in', groups['proxmox'] | default([]))
+         | selectattr('name', 'in', guests | default(proxmox_guests | map(attribute='name')))
+         | list }}
+
+- name: Report guests skipped as already in [proxmox]
+  ansible.builtin.debug:
+    msg: "Already in inventory [proxmox], skipped: {{ pve_skipped }}"
+  vars:
+    pve_skipped: >-
+      {{ proxmox_guests | selectattr('pve_host', 'equalto', inventory_hostname)
+         | selectattr('name', 'in', groups['proxmox'] | default([]))
+         | map(attribute='name') | list }}
+  when: pve_skipped | length > 0
+
+# Only nodes with work to do talk to the API, so only they need a token: a
+# [pve_nodes] host without guests in this run is left alone.
+- name: Check the API token secret is in vault
+  ansible.builtin.assert:
+    that: pve_api_token_secrets[inventory_hostname] is defined
+    fail_msg: "vault.yml lacks pve_api_token_secrets['{{ inventory_hostname }}']"
+  when: pve_node_pending | length > 0

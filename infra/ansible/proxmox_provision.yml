@@ -1,0 +1,117 @@
+# Create Proxmox VMs / LXCs from `proxmox_guests` (inventory/group_vars/pve_nodes.yml)
+# and hand them to the usual run order: server_init.yml -> tailscale_init.yml.
+#
+#   ansible-playbook proxmox_provision.yml --ask-vault-pass [--limit <pve node>] \
+#     [-e '{"guests": ["closet-garage-1"]}']
+#
+# Create-only: a guest whose vmid already exists under the same name is
+# resumed (VM disks grown/added if a run died before that, started,
+# discovered, added to the inventory), never otherwise reconfigured;
+# under a different name the run fails. Guests already listed in [proxmox]
+# are skipped entirely.
+#
+# Play 1 runs per PVE node with connection: local: the community.proxmox
+# modules talk to the node's API from this machine, using proxmoxer from the
+# Python that runs Ansible (flake.nix ansibleEnv). The two root-only steps
+# switch to SSH on the node when pve_root_ssh is true; see group_vars.
+- name: Provision Proxmox guests
+  hosts: pve_nodes
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  module_defaults:
+    group/community.proxmox.proxmox:
+      api_host: "{{ pve_api_host }}"
+      api_port: "{{ pve_api_port }}"
+      api_user: "{{ pve_api_user }}"
+      api_token_id: "{{ pve_api_token_id }}"
+      api_token_secret: "{{ pve_api_token_secrets[inventory_hostname] }}"
+      validate_certs: "{{ pve_api_validate_certs }}"
+
+  tasks:
+    # must contain 'ssh_pubkey_path' and 'pve_api_token_secrets'
+    - name: Load vault variables
+      ansible.builtin.include_vars: vault.yml
+
+    - name: Check proxmoxer is importable by the Ansible Python
+      ansible.builtin.command: "{{ ansible_playbook_python }} -c 'import proxmoxer, requests'"
+      register: pve_proxmoxer_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require proxmoxer
+      ansible.builtin.assert:
+        that: pve_proxmoxer_check.rc == 0
+        fail_msg: >-
+          {{ ansible_playbook_python }} cannot import proxmoxer/requests. Run
+          ansible from the nix devShell (flake.nix ansibleEnv), not a pipx or
+          system ansible. {{ pve_proxmoxer_check.stderr | default('') }}
+
+    - name: Validate proxmox_guests and pick this node guests
+      ansible.builtin.import_tasks: tasks/proxmox_validate.yml
+
+    - name: Ensure templates, images and snippet on this node
+      ansible.builtin.include_tasks: tasks/proxmox_images.yml
+      when: pve_node_pending | length > 0
+
+    - name: Provision each pending guest
+      ansible.builtin.include_tasks: tasks/proxmox_guest.yml
+      loop: "{{ pve_node_pending }}"
+      loop_control:
+        loop_var: guest
+        label: "{{ guest.name }} ({{ guest.type }} {{ guest.vmid }})"
+
+    # add_host runs once per play, not per host, so collect every node's
+    # results here rather than calling it inside the per-node loop.
+    - name: Add new guests to this run inventory
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: [proxmox, pve_new_guests]
+        ansible_host: "{{ item.address }}"
+        ansible_ssh_common_args: "{{ item.ssh_args }}"
+        pve_guest_type: "{{ item.type }}"
+      loop: >-
+        {{ ansible_play_hosts | map('extract', hostvars, 'pve_provisioned') | flatten }}
+      loop_control:
+        label: "{{ item.name }} -> {{ item.address }}"
+      changed_when: false
+
+# New guests: wait out cloud-init (VMs) and make sure python3 exists (the
+# Debian LXC template may lack it), so server_init.yml can run next.
+- name: Prepare new guests for server_init
+  hosts: pve_new_guests
+  gather_facts: false
+  tags: [guest_prep]
+  vars:
+    ansible_user: root
+    # extra_args, not common_args: a play var would override the guest's
+    # ProxyJump in ansible_ssh_common_args.
+    ansible_ssh_extra_args: "-o StrictHostKeyChecking=accept-new"
+
+  tasks:
+    - name: Wait for cloud-init to finish
+      ansible.builtin.raw: |
+        if command -v cloud-init >/dev/null; then
+          cloud-init status --wait >/dev/null; rc=$?
+          # 2 = finished with (deprecation) warnings
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
+        fi
+      changed_when: false
+
+    - name: Install python3 if missing
+      ansible.builtin.raw: |
+        if command -v python3 >/dev/null; then echo present; else
+          apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3 && echo installed
+        fi
+      register: pve_python_install
+      changed_when: "'installed' in pve_python_install.stdout"
+
+    - name: Next steps
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }} ({{ pve_guest_type }}) is up at {{ ansible_host }}; added to [proxmox] in inventory/hosts.ini."
+          - "Next: ansible-playbook server_init.yml --ask-vault-pass --limit {{ inventory_hostname }}"
+          - "Then: ansible-playbook tailscale_init.yml --ask-vault-pass --limit {{ inventory_hostname }}"
+          - "Then add it to its service groups in hosts.ini, plus any host_vars (e.g. garage_data_dir on an extra volume's mountpoint)."

@@ -74,6 +74,35 @@
         ps.graph-tool
         ps.scikit-learn
       ]);
+
+      # ansible-core in a Python env that also has the community.proxmox
+      # module deps (proxmoxer, requests): proxmox_provision.yml runs those
+      # modules on localhost with ansible_playbook_python, so they must import
+      # from the same interpreter that runs ansible. Only the ansible* bins are
+      # exposed: the env's own python3 would otherwise shadow analysisPython's.
+      ansibleEnv =
+        let
+          env = pkgs.python3.withPackages (ps: [
+            ps.ansible-core
+            ps.proxmoxer
+            ps.requests
+          ]);
+        in
+        pkgs.runCommand "ansible-core-with-proxmoxer" { } ''
+          mkdir -p $out/bin
+          for b in ${env}/bin/ansible*; do ln -s "$b" "$out/bin/"; done
+        '';
+
+      # Chromium + its headless shell (headless launches need the latter) and
+      # Firefox, for check_report. The default bundle also builds WebKit,
+      # which fails to link (libmanette) at the current nixpkgs pin.
+      playwrightBrowsers = pkgs.playwright-driver.browsers.override {
+        withFirefox = true;
+        withWebkit = false;
+        withFfmpeg = false;
+        withChromiumHeadlessShell = true;
+      };
+      playwrightFonts = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.inter ]; };
     in
     {
       packages.${system} = { inherit garage-bin nats-server-bin bkb-mcp; };
@@ -101,6 +130,12 @@
           bitcoind
           garage-bin
           nats-server-bin
+
+          # Deploy (infra/ansible/). ansible-core, matching the controller's
+          # core 2.21, plus proxmoxer (see ansibleEnv); collections come via
+          # ANSIBLE_COLLECTIONS_PATH below.
+          ansibleEnv
+          ansible-lint
 
           # Ops / analysis CLIs
           duckdb
@@ -138,6 +173,26 @@
           # justfile sets this too; exported here so bare cargo builds outside
           # just don't try to reach a database.
           SQLX_OFFLINE = "true";
+          # The playbooks use ansible.utils (ipaddr), community.general (ufw)
+          # and community.proxmox (proxmox_provision.yml). The `ansible` community package bundles both; pointing core
+          # at its collection tree beats `ansible-galaxy install` into ~/.ansible,
+          # and ansible-lint resolves modules through the same path.
+          ANSIBLE_COLLECTIONS_PATH = "${pkgs.python3Packages.ansible}/${pkgs.python3.sitePackages}";
+          # uv's venvs (analysis/) run on the Nix python, which does not search
+          # the host's /usr/lib: manylinux wheels (duckdb, polars, vl-convert)
+          # then fail with "libstdc++.so.6: cannot open shared object file"
+          # (numpy >= 2.4 also wants libz.so.1).
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+          # Headless Chromium for analysis/ (gossip_metrics report checks).
+          # The pip `playwright` in analysis/pyproject.toml is pinned to
+          # pkgs.playwright-driver.version: each release expects one browser
+          # revision, and a mismatch fails at launch with "Executable doesn't
+          # exist". Bump both together.
+          PLAYWRIGHT_BROWSERS_PATH = "${playwrightBrowsers}";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+          # The devbox has no system fonts: without this Chromium lays out
+          # text with zero size and screenshots come out blank.
+          FONTCONFIG_FILE = "${playwrightFonts}";
         };
       };
     };

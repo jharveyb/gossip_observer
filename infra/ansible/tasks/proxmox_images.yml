@@ -1,0 +1,70 @@
+# Per node, before creating guests: the LXC template, the VM cloud image and
+# the VM vendor snippet, each only if a pending guest on this node needs it.
+# Downloads go through the node's download-url API (checksum-verified there).
+
+- name: Debian 13 LXC template
+  community.proxmox.proxmox_template:
+    node: "{{ pve_node_name }}"
+    storage: "{{ pve_template_storage }}"
+    content_type: vztmpl
+    url: "{{ pve_lxc_template_url }}"
+    template: "{{ pve_lxc_template_file }}"
+    checksum_algorithm: sha512
+    checksum: "{{ pve_lxc_template_sha512 }}"
+    timeout: 900
+  when: pve_node_pending | selectattr('type', 'equalto', 'lxc') | length > 0
+
+- name: VM image and vendor snippet
+  when: pve_node_pending | selectattr('type', 'equalto', 'vm') | length > 0
+  block:
+    # download-url only accepts a .qcow2 into the `import` content type from
+    # libpve-storage-perl 8.3.6 (PVE 8.4); older nodes fail with "invalid
+    # filename or wrong extension". LXC needs only PVE >= 8.1.
+    - name: Read the PVE version
+      ansible.builtin.uri:
+        url: "{{ pve_api_url }}/version"
+        headers:
+          Authorization: "{{ pve_api_auth_header }}"
+        validate_certs: "{{ pve_api_validate_certs }}"
+      register: pve_version
+      check_mode: false
+      no_log: true
+
+    - name: Require PVE 8.4 or later for VMs
+      ansible.builtin.assert:
+        that: pve_version.json.data.version is version('8.4', '>=')
+        fail_msg: >-
+          {{ inventory_hostname }} runs PVE {{ pve_version.json.data.version }}; creating VMs
+          from the cloud image needs PVE >= 8.4 (qcow2 downloads into import storage).
+          Upgrade the node, or use LXC guests there.
+
+    - name: Debian 13 genericcloud image
+      community.proxmox.proxmox_template:
+        node: "{{ pve_node_name }}"
+        storage: "{{ pve_image_storage }}"
+        content_type: import
+        url: "{{ pve_vm_image_url }}"
+        template: "{{ pve_vm_image_file }}"
+        checksum_algorithm: sha512
+        checksum: "{{ pve_vm_image_sha512 }}"
+        timeout: 1800
+
+    # An API token can't write snippets, so this one step uses root SSH.
+    - name: Cloud-init vendor snippet (root SSH)
+      ansible.builtin.template:
+        src: pve_vm_vendor.yaml.j2
+        dest: "{{ pve_snippets_dir }}/{{ pve_vm_vendor_snippet }}"
+        owner: root
+        group: root
+        mode: "0644"
+      connection: ssh
+      vars:
+        ansible_user: root
+        ansible_python_interpreter: /usr/bin/python3
+      when: pve_root_ssh | bool
+
+# Without root SSH there is no pre-check that the snippet exists: the content
+# listing hides snippets from tokens lacking Datastore.Allocate on the storage
+# (PVE::Storage::check_volume_access), which is too broad a grant. PVE reads
+# the snippet at VM start instead; proxmox_guest.yml turns that failure into
+# the manual steps.

@@ -1,0 +1,147 @@
+# Proxmox VE nodes that proxmox_provision.yml creates guests on.
+#
+# Each [pve_nodes] inventory host is one PVE *node*, reached over the API with
+# a per-node token (secret in vault.yml: pve_api_token_secrets[<inventory
+# hostname>]). Nodes of one cluster share pve_api_host and differ in
+# pve_node_name; standalone hosts each have their own pve_api_host.
+#
+# Per-node overrides go on the inventory line or in host_vars/<node>.yml.
+# Setup of the API user/role/token is in README.md "Proxmox guests".
+
+# --- API access ---
+pve_api_host: "{{ ansible_host | default(inventory_hostname) }}"
+pve_api_port: 8006
+# user@realm exactly as PVE lists it (Datacenter > Users); the realm counts.
+pve_api_user: "provisioner@pam"
+# Token name only (the part after '!'), e.g. provisioner@pve!ansible-provisioner
+pve_api_token_id: "ansible-provisioner"
+# A stock PVE install serves a self-signed certificate; set false per node
+# (or install a real cert) rather than here.
+pve_api_validate_certs: true
+# The PVE node name as Proxmox knows it (`pvesh get /nodes`), which can differ
+# from our inventory name.
+pve_node_name: "{{ inventory_hostname }}"
+
+# Root SSH to the node (ansible_host + ansible_user=root on the inventory
+# line). Only two steps need it, because an API token can't do them: writing
+# the VM cloud-init vendor snippet, and passing /dev/net/tun into LXCs
+# (`pct set --dev0`, root@pam only). With false, the play prints the exact
+# manual step when one is missing (tun: checked over the API; snippet: shows
+# up as a failed VM start, since a token can't list snippets).
+pve_root_ssh: false
+
+# Base URL and auth header for the few calls community.proxmox doesn't cover
+# (version check, guest firewall options). Tasks using them set no_log.
+pve_api_url: "https://{{ pve_api_host }}:{{ pve_api_port }}/api2/json"
+pve_api_auth_header: >-
+  PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secrets[inventory_hostname] }}
+
+# SSH jump host for reaching a new guest on the node's LAN until it joins
+# Tailscale, as [user@]host, e.g. "root@pve.example.ts.net". Any user with TCP
+# forwarding works; root isn't needed. Written into the guest's hosts.ini line
+# as ansible_ssh_common_args='-o ProxyJump=...', which tailscale_init.yml
+# removes when it switches the guest to its Tailscale name. Empty: connect
+# directly.
+pve_guest_ssh_jump: ""
+
+# --- Firewall ---
+# Datacenter security groups (Datacenter > Firewall > Security Group) to
+# attach to a guest's net0 before its first start: the guest's
+# firewall_groups, else this node-level default. When the play attaches
+# groups, it also enables the guest's firewall (with dhcp=1, since guests use
+# DHCP) and leaves its in/out policies as PVE has them. With no groups (the
+# default) the guest's firewall is left alone, i.e. off. Guest rules only take
+# effect while the datacenter firewall is enabled; the play warns if it isn't.
+# pve_guest_firewall_groups: ["default", "tailscale"]
+
+# --- Storage / network ---
+# Guest disk storage and bridge are set per guest (storage, bridge), with no
+# default here: they differ between hosts and clusters.
+# Download and snippet storages. "local" exists on every PVE install; each
+# must have content types: vztmpl (LXC template), import (VM cloud image),
+# snippets (VM vendor data). `pvesm set local --content <existing>,import,snippets`
+pve_template_storage: "local"
+pve_image_storage: "local"
+pve_snippets_storage: "local"
+# Filesystem path of pve_snippets_storage's snippets/ dir (root-SSH write only).
+pve_snippets_dir: "/var/lib/vz/snippets"
+
+# --- Images (pinned; both downloaded by URL + sha512 over the API) ---
+# Debian 13 genericcloud. Releases: https://cloud.debian.org/images/cloud/trixie/
+# (take the sha512 from that release's SHA512SUMS).
+pve_vm_image_release: "20261130-2678"
+pve_vm_image_file: "debian-13-genericcloud-amd64-{{ pve_vm_image_release }}.qcow2"
+pve_vm_image_url: "https://cloud.debian.org/images/cloud/trixie/{{ pve_vm_image_release }}/{{ pve_vm_image_file }}"
+pve_vm_image_sha512: "f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407"
+# Proxmox's Debian 13 LXC template. Index + sha512sum:
+# http://download.proxmox.com/images/aplinfo-pve-9.dat
+pve_lxc_template_file: "debian-13-standard_13.6-1_amd64.tar.zst"
+pve_lxc_template_url: "https://download.proxmox.com/images/system/{{ pve_lxc_template_file }}"
+pve_lxc_template_sha512: "4c0c27ca6ceab5ef0b84db57825a00f26157ef1854bafe97297813e1cbe8ecb8cc9c453cab6b3b0efe1ba193a50c47ece1e41d950e411b8730b835b71e9e754b"
+# Name of the (generic, secret-free) cloud-init vendor snippet every VM uses.
+pve_vm_vendor_snippet: "gobserver-vendor.yaml"
+
+# --- Guest defaults (each overridable per guest) ---
+pve_guest_defaults:
+  cores: 2
+  memory: 2048 # MiB
+  swap: 512 # MiB, LXC only
+  disk_gb: 16
+pve_vm_cpu_default: "x86-64-v2-AES"
+# ip6= for VM ipconfig0 / LXC net0: auto (SLAAC), dhcp, or static
+# "<addr>/<len>,gw6=<gw>". IPv4 is always DHCP (discovered after start).
+pve_guest_ip6_default: "auto"
+# LXC guests take at most one tag: community.proxmox's LXC create sends a tag
+# list as repeated form keys, which PVE joins with \0 and rejects.
+pve_guest_tags: ["gobserver"]
+
+# --- Guests ---
+# One entry per guest. Adding an entry is all it takes; the play only ever
+# *creates* guests, never changes or destroys one. Keys:
+#   name      (required) hostname + inventory name; becomes `[proxmox]` entry
+#   type      (required) vm | lxc
+#   vmid      (required) unique per PVE cluster / standalone host
+#   pve_host  (required) inventory hostname of a [pve_nodes] host
+#   cores, memory, swap, disk_gb   override pve_guest_defaults
+#   cpu, numa                      VM only (default pve_vm_cpu_default, true)
+#   ip6                            override pve_guest_ip6_default
+#   storage   (required) PVE storage ID for the guest's disks
+#   bridge    (required) network bridge, e.g. vmbr0
+#   extra_volumes  list of {size_gb, mountpoint, storage?, options?};
+#                  storage defaults to the guest's storage
+#       LXC: mount points mp0..N (PVE volumes, never host bind mounts).
+#            PVE leaves mount points out of vzdump backups unless
+#            options: "backup=1".
+#       VM:  raw disks scsi1..N; partitioning/mounting is up to you.
+#   tags                           list; LXC: at most one (see pve_guest_tags)
+#   firewall_groups                list of security groups; empty/unset (and
+#                                  no pve_guest_firewall_groups): firewall off
+#
+# proxmox_guests:
+#   - name: closet-garage-1
+#     type: lxc
+#     vmid: 320
+#     pve_host: doorstop
+#     memory: 1024
+#     extra_volumes:
+#       - { size_gb: 400, mountpoint: /srv/garage, storage: chungus_vm_images }
+#   - name: closet-db-2
+#     type: vm
+#     vmid: 321
+#     pve_host: doorstop
+#     cores: 4
+#     memory: 8192
+#     disk_gb: 64
+proxmox_guests:
+  - name: doorstop-gobserver
+    type: lxc
+    vmid: 301
+    pve_host: doorstop
+    cores: 4
+    memory: 4096
+    disk_gb: 32
+    storage: plod_vm_images
+    extra_volumes:
+      - { size_gb: 500, mountpoint: /mnt/garage, storage: chungus_vm_images }
+    bridge: vmbr1
+    firewall_groups: ["default", "tailscale"]

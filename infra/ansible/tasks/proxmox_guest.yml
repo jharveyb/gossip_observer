@@ -1,0 +1,193 @@
+# One pending guest (loop_var: guest): probe -> create (if absent) -> start ->
+# discover its address -> record it in inventory/hosts.ini under [proxmox].
+# Never modifies a guest that already exists, beyond starting it.
+
+- name: "Probe vmid {{ guest.vmid }}"
+  community.proxmox.proxmox_vm_info:
+    vmid: "{{ guest.vmid }}"
+  register: pve_probe
+
+# A failed create can leave a config reservation without a name behind;
+# that is treated as a different guest (destroy it by hand).
+- name: "Refuse to touch a different guest at vmid {{ guest.vmid }}"
+  ansible.builtin.assert:
+    that: >-
+      pve_probe.proxmox_vms | length == 0
+      or (pve_probe.proxmox_vms[0].name | default('') == guest.name
+          and pve_probe.proxmox_vms[0].type == ('qemu' if guest.type == 'vm' else 'lxc'))
+    fail_msg: >-
+      vmid {{ guest.vmid }} already exists as {{ pve_probe.proxmox_vms[0].type | default('?') }}
+      '{{ pve_probe.proxmox_vms[0].name | default('?') }}' on node
+      {{ pve_probe.proxmox_vms[0].node | default('?') }}, not {{ guest.type }} '{{ guest.name }}'.
+      Pick another vmid.
+
+- name: "Create the guest {{ guest.name }}"
+  ansible.builtin.include_tasks: "tasks/proxmox_{{ guest.type }}.yml"
+  vars:
+    pve_guest: "{{ pve_guest_defaults | combine(guest) }}"
+    pve_guest_exists: "{{ pve_probe.proxmox_vms | length > 0 }}"
+
+# Everything below needs the guest to exist; under --check nothing was created.
+- name: "Start, discover and record {{ guest.name }}"
+  when: not ansible_check_mode
+  vars:
+    pve_vm_type: "{{ 'qemu' if guest.type == 'vm' else 'lxc' }}"
+    # Empty when the node has no pve_guest_ssh_jump: connect directly.
+    pve_guest_ssh_args: >-
+      {{ ('-o ProxyJump=' ~ pve_guest_ssh_jump) if pve_guest_ssh_jump | length > 0 else '' }}
+  block:
+    # Before the first start, so the guest is never up without its rules.
+    # No groups (guest firewall_groups, else pve_guest_firewall_groups): the
+    # guest's firewall is left alone (off).
+    - name: "Firewall of {{ guest.name }}"
+      ansible.builtin.include_tasks: tasks/proxmox_firewall.yml
+      vars:
+        pve_fw_groups: "{{ guest.firewall_groups | default(pve_guest_firewall_groups | default([])) }}"
+        pve_fw_base: "{{ pve_api_url }}/nodes/{{ pve_node_name }}/{{ pve_vm_type }}/{{ guest.vmid }}/firewall"
+      when: (guest.firewall_groups | default(pve_guest_firewall_groups | default([]))) | length > 0
+
+    # PVE reads the cicustom vendor snippet at start; a missing one fails the
+    # start task (proxmox_kvm reports that as a timeout plus the task's first
+    # log line). Re-running after fixing resumes this guest.
+    - name: "Start VM {{ guest.name }}"
+      when: guest.type == 'vm'
+      block:
+        - name: "Start VM {{ guest.name }}"
+          community.proxmox.proxmox_kvm:
+            node: "{{ pve_node_name }}"
+            vmid: "{{ guest.vmid }}"
+            state: started
+      rescue:
+        - name: "Explain the failed start of {{ guest.name }}"
+          vars:
+            pve_snippet_named: "{{ 'snippets/' in (ansible_failed_result.msg | default('')) }}"
+          ansible.builtin.fail:
+            msg: |-
+              Starting VM {{ guest.name }} ({{ guest.vmid }}) failed: {{ ansible_failed_result.msg | default('?') }}
+              {% if pve_snippet_named or not (pve_root_ssh | bool) %}
+              {{ 'The cloud-init vendor snippet is missing.' if pve_snippet_named else 'If that is about the cloud-init vendor snippet:' }}
+              {% if pve_root_ssh | bool %}
+              It was written to {{ pve_snippets_dir }}; check that storage '{{ pve_snippets_storage }}' has the snippets content type.
+              {% else %}
+              No root SSH to node {{ pve_node_name }}, so create it by hand (once per node), then re-run:
+                1. pvesm set {{ pve_snippets_storage }} --content <existing types>,snippets   (if not already)
+                2. write {{ pve_snippets_dir }}/{{ pve_vm_vendor_snippet }} with:
+              {{ lookup('ansible.builtin.template', 'pve_vm_vendor.yaml.j2') | indent(6, first=true) }}
+              {% endif %}
+              {% endif %}
+
+    - name: "Start LXC {{ guest.name }}"
+      community.proxmox.proxmox:
+        node: "{{ pve_node_name }}"
+        vmid: "{{ guest.vmid }}"
+        state: started
+      when: guest.type == 'lxc'
+
+    # VMs report addresses only once cloud-init has installed and started
+    # qemu-guest-agent (a few minutes on first boot); until then the agent
+    # call errors, hence failed_when: false.
+    - name: "Wait for an address on {{ guest.name }}"
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ guest.vmid }}"
+        type: "{{ pve_vm_type }}"
+        network: true
+      register: pve_net
+      failed_when: false
+      until: (pve_addr_v4 + pve_addr_v6) | length > 0
+      retries: 60
+      delay: 10
+      vars: &pve_addr_vars
+        pve_ifaces: >-
+          {{ (pve_net.proxmox_vms | default([{}]))[0].network | default([])
+             | rejectattr('name', 'in', ['lo', 'tailscale0']) | list }}
+        # VM agent: ip-addresses[].ip-address (type ipv4/ipv6). LXC: the same
+        # list on newer PVE, and inet/inet6 ("addr/len") on all versions.
+        pve_addrs: >-
+          {{ (pve_ifaces | map(attribute='ip-addresses', default=[]) | flatten
+              | map(attribute='ip-address') | list)
+             + (pve_ifaces | map(attribute='inet', default='') | select | list)
+             + (pve_ifaces | map(attribute='inet6', default='') | select | list) }}
+        pve_addrs_bare: "{{ pve_addrs | map('regex_replace', '/.*$', '') | unique | list }}"
+        pve_addr_v4: >-
+          {{ pve_addrs_bare | select('match', '^[0-9]+(\.[0-9]+){3}$')
+             | reject('match', '^127\.') | list }}
+        pve_addr_v6: >-
+          {{ pve_addrs_bare | select('search', ':')
+             | reject('match', '(?i)^fe80:') | reject('equalto', '::1') | list }}
+
+    - name: "Require an address for {{ guest.name }}"
+      vars: *pve_addr_vars
+      ansible.builtin.assert:
+        that: (pve_addr_v4 + pve_addr_v6) | length > 0
+        fail_msg: >-
+          No address for {{ guest.name }} after 10 min. VM: is qemu-guest-agent
+          running (cloud-init vendor snippet applied)? Both: does the bridge
+          {{ guest.bridge }} have DHCP/RA? Last answer:
+          {{ pve_net.msg | default(pve_net.proxmox_vms | default('none')) }}
+
+    - name: "Record the address of {{ guest.name }}"
+      vars: *pve_addr_vars
+      ansible.builtin.set_fact:
+        pve_guest_address: "{{ (pve_addr_v4 + pve_addr_v6) | first }}"
+        pve_guest_addresses: "{{ pve_addr_v4 + pve_addr_v6 }}"
+
+    - name: "Wait for SSH on {{ guest.name }}"
+      ansible.builtin.wait_for:
+        host: "{{ pve_guest_address }}"
+        port: 22
+        timeout: 300
+      when: pve_guest_ssh_args | length == 0
+
+    # Through the jump host the guest's LAN address isn't reachable from
+    # here, so log in end to end instead (also proves the key works). A
+    # failed ssh is a normal task failure, which `until` retries; an
+    # unreachable host would not be.
+    - name: "Wait for SSH through the jump host on {{ guest.name }}"
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -o
+          - "ProxyJump={{ pve_guest_ssh_jump }}"
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - StrictHostKeyChecking=accept-new
+          - "root@{{ pve_guest_address }}"
+          - "true"
+      register: pve_ssh_probe
+      until: pve_ssh_probe.rc == 0
+      retries: 30
+      delay: 10
+      changed_when: false
+      when: pve_guest_ssh_args | length > 0
+
+    # throttle: every node's play writes the same file.
+    - name: Ensure a [proxmox] section in hosts.ini
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}{{ hostfile_path }}"
+        line: "[proxmox]"
+        backup: true
+      throttle: 1
+
+    - name: "Add to [proxmox] in hosts.ini {{ guest.name }}"
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}{{ hostfile_path }}"
+        # tailscale_init.yml strips the ProxyJump part again (tasks/tailscale.yml).
+        line: >-
+          {{ guest.name }} ansible_host={{ pve_guest_address }}{{
+          (" ansible_ssh_common_args='" ~ pve_guest_ssh_args ~ "'") if pve_guest_ssh_args | length > 0 else '' }}
+        insertafter: '^\[proxmox\]$'
+      throttle: 1
+
+    - name: "Note as provisioned {{ guest.name }}"
+      ansible.builtin.set_fact:
+        pve_provisioned: >-
+          {{ pve_provisioned + [{'name': guest.name, 'type': guest.type,
+                                 'address': pve_guest_address,
+                                 'ssh_args': pve_guest_ssh_args}] }}
+
+    - name: "Addresses of {{ guest.name }}"
+      ansible.builtin.debug:
+        msg: "{{ guest.name }}: ansible_host={{ pve_guest_address }} (all: {{ pve_guest_addresses }})"
